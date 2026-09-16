@@ -23,16 +23,11 @@ export default function useIdleTimeout(enabled) {
   const navigate = useNavigate();
   const [showWarning, setShowWarning] = useState(false);
   // Computed once, synchronously, on mount — before any protected children render.
-  // Clears the stale session immediately so the token can't linger as "still valid".
-  const [expired] = useState(() => {
-    const isExpired = enabled && idleGapExceeded();
-    if (isExpired) {
-      localStorage.removeItem("userInfo");
-      localStorage.removeItem("token");
-      localStorage.removeItem(LAST_ACTIVITY_KEY);
-    }
-    return isExpired;
-  });
+  // Pure: only reads localStorage, never writes. Clearing the stale session is a
+  // side effect and lives in the effect below, so StrictMode's double-invoke of
+  // this initializer (dev only) can't have the first call's cleanup blind the
+  // second call into reading back a missing key and computing "not expired".
+  const [expired] = useState(() => enabled && idleGapExceeded());
   const warningTimerRef = useRef(null);
   const logoutTimerRef = useRef(null);
 
@@ -69,6 +64,11 @@ export default function useIdleTimeout(enabled) {
   useEffect(() => {
     if (!enabled || expired) {
       clearTimers();
+      if (expired) {
+        localStorage.removeItem("userInfo");
+        localStorage.removeItem("token");
+        localStorage.removeItem(LAST_ACTIVITY_KEY);
+      }
       return;
     }
 
