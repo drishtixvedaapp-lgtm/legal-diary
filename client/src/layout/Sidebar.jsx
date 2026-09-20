@@ -3,7 +3,7 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import {
   LayoutDashboard, Users, Briefcase, CalendarDays,
   Bell, Scale, Archive, LogOut, ChevronRight, Search, Filter, Mic,
-  Menu, X,
+  Menu, X, UserCircle,
 } from "lucide-react";
 import { isAdmin, isLawyer } from "../utils/roleHelper";
 import useIsMobile from "../hooks/useIsMobile";
@@ -27,6 +27,7 @@ const Sidebar = () => {
       { name: "Voice Phone Fill", path: "/voice-phone",      icon: Mic },
     ] : []),
     { name: "Notifications",  path: "/notifications", icon: Bell       },
+    { name: "Profile",        path: "/profile",       icon: UserCircle },
     ...(isAdmin() ? [
       { name: "Admin Panel",  path: "/admin",         icon: Scale      },
     ] : []),
