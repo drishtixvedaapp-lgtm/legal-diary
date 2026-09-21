@@ -102,6 +102,104 @@ const RepresentsBadge = ({ side }) => {
   );
 };
 
+// ── Searchable client dropdown ───────────────────────────────────────────────
+// A plain <select> doesn't scale once there are 20+ clients — this filters
+// the list as you type, matching anywhere in the name (not just the start).
+const ClientSearchSelect = ({ clients, value, onChange }) => {
+  const [query, setQuery]         = useState("");
+  const [open, setOpen]           = useState(false);
+  const [highlight, setHighlight] = useState(0);
+  const wrapRef = useRef(null);
+
+  const selected = clients.find(c => c._id === value) || null;
+
+  // Keep the input text in sync with the selected client while not typing.
+  useEffect(() => {
+    if (!open) setQuery(selected ? selected.name : "");
+  }, [selected, open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onClickOutside = (e) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false);
+    };
+    document.addEventListener("mousedown", onClickOutside);
+    return () => document.removeEventListener("mousedown", onClickOutside);
+  }, [open]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return clients;
+    return clients.filter(c => c.name?.toLowerCase().includes(q));
+  }, [clients, query]);
+
+  useEffect(() => { setHighlight(0); }, [query, open]);
+
+  const handleSelect = (c) => {
+    onChange(c._id);
+    setQuery(c.name);
+    setOpen(false);
+  };
+
+  const handleKeyDown = (e) => {
+    if (!open) {
+      if (e.key === "ArrowDown" || e.key === "Enter") { e.preventDefault(); setOpen(true); }
+      return;
+    }
+    if (e.key === "ArrowDown") { e.preventDefault(); setHighlight(h => Math.min(h + 1, filtered.length - 1)); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); setHighlight(h => Math.max(h - 1, 0)); }
+    else if (e.key === "Enter") { e.preventDefault(); if (filtered[highlight]) handleSelect(filtered[highlight]); }
+    else if (e.key === "Escape") { setOpen(false); setQuery(selected ? selected.name : ""); }
+  };
+
+  return (
+    <div ref={wrapRef} style={{ position:"relative", flex:1 }}>
+      <input
+        type="text"
+        value={query}
+        placeholder="— Select Client — (type to search)"
+        onChange={e => {
+          setQuery(e.target.value);
+          setOpen(true);
+          if (value) onChange("");
+        }}
+        onFocus={e => { setOpen(true); focusHandlers.onFocus(e); }}
+        onBlur={focusHandlers.onBlur}
+        onKeyDown={handleKeyDown}
+        style={inputStyle({ paddingRight: value ? 32 : 12 })}
+        autoComplete="off"
+      />
+      {value && (
+        <button type="button" title="Clear client"
+          onMouseDown={e => e.preventDefault()}
+          onClick={() => { onChange(""); setQuery(""); }}
+          style={{ position:"absolute", right:8, top:"50%", transform:"translateY(-50%)", background:"none", border:"none", color:"#94a3b8", fontSize:16, cursor:"pointer", lineHeight:1, padding:4 }}>
+          ×
+        </button>
+      )}
+      {open && (
+        <div
+          onMouseDown={e => e.preventDefault()}
+          style={{ position:"absolute", top:"calc(100% + 4px)", left:0, right:0, zIndex:20, background:"#fff", border:"1.5px solid #e2e8f0", borderRadius:9, boxShadow:"0 8px 24px rgba(15,23,42,0.12)", maxHeight:240, overflowY:"auto" }}
+        >
+          {filtered.length === 0 ? (
+            <p style={{ margin:0, padding:"10px 12px", fontSize:13, color:"#94a3b8", fontStyle:"italic" }}>
+              No clients match "{query}"
+            </p>
+          ) : filtered.map((c, i) => (
+            <div key={c._id}
+              onClick={() => handleSelect(c)}
+              style={{ padding:"9px 12px", fontSize:13.5, cursor:"pointer", color: c._id === value ? "#1d4ed8" : "#0f172a", background: i === highlight ? "#eff6ff" : "#fff", fontWeight: c._id === value ? 600 : 400 }}
+            >
+              {c.name}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
 // ── Party editor ──────────────────────────────────────────────────────────────
 const PartyEditor = ({ label, parties, onChange }) => {
   const isMobile = useIsMobile();
@@ -593,10 +691,11 @@ const Cases = () => {
               {/* Our client (main party) */}
               <FormField label={formData.lawyerRepresents.includes("Appellant") ? "Appellant / Complainant (Main Client)" : "Respondent / Defendant (Main Client)"} hint="Optional if WhatsApp Group ID is provided">
                 <div style={{ display:"flex", flexDirection: isMobile ? "column" : "row", gap:8 }}>
-                  <select name="client" value={formData.client} onChange={handleChange} style={{ ...inputStyle(), flex:1 }} {...focusHandlers}>
-                    <option value="">— Select Client —</option>
-                    {clients.map(c => <option key={c._id} value={c._id}>{c.name}</option>)}
-                  </select>
+                  <ClientSearchSelect
+                    clients={clients}
+                    value={formData.client}
+                    onChange={val => setFormData(prev => ({ ...prev, client: val }))}
+                  />
                   <button type="button" onClick={() => setShowClientModal(true)} title="Add new client" style={{ padding: isMobile ? "12px 16px" : "0 16px", borderRadius:9, border:"1.5px solid #bfdbfe", background:"#eff6ff", color:"#1d4ed8", fontWeight:700, fontSize:13, cursor:"pointer", whiteSpace:"nowrap", flexShrink:0 }}>
                     + New Client
                   </button>
