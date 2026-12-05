@@ -34,16 +34,27 @@ const fieldStyle = {
   fontFamily: "inherit", width: "100%", boxSizing: "border-box",
 };
 const readOnlyFieldStyle = { ...fieldStyle, background: "#f8fafc", color: "#64748b" };
+const undoButtonStyle = { border: "none", background: "none", color: "#2563eb", fontWeight: 700, cursor: "pointer", padding: 0, fontSize: 12, fontFamily: "inherit" };
 
-function rowCardStyle(status) {
-  if (status === "saved") return { ...card, background: "#f0fdf4", border: "1.5px solid #86efac" };
-  if (status === "error") return { ...card, background: "#fef2f2", border: "1.5px solid #fca5a5" };
+const outcomeOptions = [
+  { value: "next", label: "Next hearing" },
+  { value: "Allowed", label: "Disposed - Allowed" },
+  { value: "Dismissed", label: "Disposed - Dismissed" },
+  { value: "Settled", label: "Disposed - Settled" },
+  { value: "Withdrawn", label: "Disposed - Withdrawn" },
+  { value: "Other", label: "Closed - Other" },
+];
+
+function rowCardStyle(row) {
+  if (row.closed) return { ...card, background: "#f1f5f9", border: "1.5px solid #cbd5e1" };
+  if (row.status === "saved") return { ...card, background: "#f0fdf4", border: "1.5px solid #86efac" };
+  if (row.status === "error") return { ...card, background: "#fef2f2", border: "1.5px solid #fca5a5" };
   return card;
 }
 
-function remainingSeconds(row) {
-  if (!row.notifyDeadline) return 0;
-  return Math.max(0, Math.ceil((row.notifyDeadline - Date.now()) / 1000));
+function remainingSecondsFor(deadline) {
+  if (!deadline) return 0;
+  return Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
 }
 
 export default function HearingSheet() {
@@ -83,11 +94,16 @@ export default function HearingSheet() {
           nextDate: "",
           name: "",
           phone: "",
+          outcome: "next",
           status: "idle",
           errorMsg: null,
           undoError: null,
           notifyIn: null,
           notifyDeadline: null,
+          closed: false,
+          closeReason: null,
+          closeUndoDeadline: null,
+          closeUndoError: null,
         }))
       );
     } catch {
@@ -103,7 +119,7 @@ export default function HearingSheet() {
   }, [date]);
 
   useEffect(() => {
-    const anyPending = cases.some((c) => c.notifyDeadline);
+    const anyPending = cases.some((c) => c.notifyDeadline || c.closeUndoDeadline);
     if (!anyPending) return;
     const id = setInterval(() => setTick((t) => t + 1), 1000);
     return () => clearInterval(id);
@@ -146,10 +162,86 @@ export default function HearingSheet() {
   }
 
   function maybeAutosave(row) {
-    if (row.status === "saving" || row.status === "saved") return;
+    if (row.closed || row.status === "saving" || row.status === "saved") return;
     if (!row.nextDate) return;
     if (!row.client && (row.phone || "").length !== 10) return;
     saveRow(row);
+  }
+
+  async function closeCase(row, closeReason) {
+    setCaseState(row.id, { status: "saving", errorMsg: null });
+    try {
+      const res = await sheetFetch("/sheet/save", token, {
+        method: "POST",
+        body: JSON.stringify({ caseId: row.id, closeReason }),
+      });
+      if (res.status === 401) {
+        setExpired(true);
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setCaseState(row.id, { status: "error", errorMsg: data.message || "Failed to close case.", outcome: "next" });
+        return;
+      }
+      setCaseState(row.id, {
+        status: "closed",
+        closed: true,
+        closeReason,
+        errorMsg: null,
+        closeUndoDeadline: data.undoSeconds ? Date.now() + data.undoSeconds * 1000 : null,
+        closeUndoError: null,
+      });
+    } catch {
+      setCaseState(row.id, { status: "error", errorMsg: "Network error.", outcome: "next" });
+    }
+  }
+
+  function handleOutcomeChange(row, value) {
+    if (value === "next") {
+      setCaseState(row.id, { outcome: "next" });
+      return;
+    }
+    const confirmed = window.confirm(`Mark this case as disposed (${value})?`);
+    if (!confirmed) {
+      setCaseState(row.id, { outcome: "next" });
+      return;
+    }
+    setCaseState(row.id, { outcome: value });
+    closeCase(row, value);
+  }
+
+  async function handleReopen(row) {
+    try {
+      const res = await sheetFetch("/sheet/reopen", token, {
+        method: "POST",
+        body: JSON.stringify({ caseId: row.id }),
+      });
+      if (res.status === 401) {
+        setExpired(true);
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 409) {
+        setCaseState(row.id, { closeUndoError: data.message || "Cannot undo — already final." });
+        return;
+      }
+      if (!res.ok) {
+        setCaseState(row.id, { closeUndoError: data.message || "Reopen failed." });
+        return;
+      }
+      setCaseState(row.id, {
+        status: "idle",
+        closed: false,
+        closeReason: null,
+        outcome: "next",
+        closeUndoDeadline: null,
+        closeUndoError: null,
+        errorMsg: null,
+      });
+    } catch {
+      setCaseState(row.id, { closeUndoError: "Network error." });
+    }
   }
 
   function handleDateChange(row, value) {
@@ -210,28 +302,42 @@ export default function HearingSheet() {
     );
   }
 
-  const doneCount = cases.filter((c) => c.status === "saved").length;
-  const needDateCount = cases.filter((c) => c.status !== "saved" && !c.nextDate).length;
+  const doneCount = cases.filter((c) => c.status === "saved" || c.closed).length;
+  const needDateCount = cases.filter((c) => !c.closed && c.status !== "saved" && !c.nextDate).length;
   const needPhoneCount = cases.filter(
-    (c) => c.status !== "saved" && c.nextDate && !c.client && (c.phone || "").length < 10
+    (c) => !c.closed && c.status !== "saved" && c.nextDate && !c.client && (c.phone || "").length < 10
   ).length;
 
   const StatusBlock = ({ row }) => {
+    if (row.closed) {
+      const remaining = remainingSecondsFor(row.closeUndoDeadline);
+      return (
+        <div style={{ fontSize: 12, color: "#475569", marginTop: 6 }}>
+          ⚪ Closed - {row.closeReason}
+          {remaining > 0 && (
+            <>
+              {" "}—{" "}
+              <button onClick={() => handleReopen(row)} style={undoButtonStyle}>
+                Undo
+              </button>
+            </>
+          )}
+          {row.closeUndoError && <div style={{ color: "#b91c1c", marginTop: 4 }}>{row.closeUndoError}</div>}
+        </div>
+      );
+    }
     if (row.status === "error") {
       return <div style={{ fontSize: 12, color: "#b91c1c", marginTop: 6 }}>⚠️ {row.errorMsg}</div>;
     }
     if (row.status === "saved") {
-      const remaining = remainingSeconds(row);
+      const remaining = remainingSecondsFor(row.notifyDeadline);
       return (
         <div style={{ fontSize: 12, color: "#15803d", marginTop: 6 }}>
           ✅ Saved
           {remaining > 0 && (
             <>
               {" "}· Client will be notified in {remaining}s —{" "}
-              <button
-                onClick={() => handleUndo(row)}
-                style={{ border: "none", background: "none", color: "#2563eb", fontWeight: 700, cursor: "pointer", padding: 0, fontSize: 12, fontFamily: "inherit" }}
-              >
+              <button onClick={() => handleUndo(row)} style={undoButtonStyle}>
                 Undo
               </button>
             </>
@@ -250,9 +356,9 @@ export default function HearingSheet() {
   };
 
   const RowFields = ({ row, stacked }) => {
-    const locked = row.status === "saved" || row.status === "saving";
+    const locked = row.closed || row.status === "saved" || row.status === "saving";
     return (
-      <div style={{ display: "grid", gridTemplateColumns: stacked ? "1fr 1fr" : "repeat(6, 1fr)", gap: 10 }}>
+      <div style={{ display: "grid", gridTemplateColumns: stacked ? "1fr 1fr" : "repeat(7, 1fr)", gap: 10 }}>
         <div>
           <label style={label}>Case Number</label>
           <input style={readOnlyFieldStyle} value={row.caseNumber || ""} readOnly disabled />
@@ -269,6 +375,19 @@ export default function HearingSheet() {
             readOnly
             disabled
           />
+        </div>
+        <div>
+          <label style={label}>Outcome</label>
+          <select
+            style={fieldStyle}
+            value={row.outcome}
+            disabled={row.closed || row.status === "saving"}
+            onChange={(e) => handleOutcomeChange(row, e.target.value)}
+          >
+            {outcomeOptions.map((o) => (
+              <option key={o.value} value={o.value}>{o.label}</option>
+            ))}
+          </select>
         </div>
         <div>
           <label style={label}>Next Hearing</label>
@@ -333,7 +452,7 @@ export default function HearingSheet() {
       ) : isMobile ? (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           {cases.map((row) => (
-            <div key={row.id} style={rowCardStyle(row.status)}>
+            <div key={row.id} style={rowCardStyle(row)}>
               <RowFields row={row} stacked />
               <StatusBlock row={row} />
             </div>
@@ -341,13 +460,13 @@ export default function HearingSheet() {
         </div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: 10, padding: "0 14px" }}>
-            {["Case Number", "Title", "Today's Hearing", "Next Hearing", "Client Name", "Client Phone"].map((h) => (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 10, padding: "0 14px" }}>
+            {["Case Number", "Title", "Today's Hearing", "Outcome", "Next Hearing", "Client Name", "Client Phone"].map((h) => (
               <div key={h} style={label}>{h}</div>
             ))}
           </div>
           {cases.map((row) => (
-            <div key={row.id} style={rowCardStyle(row.status)}>
+            <div key={row.id} style={rowCardStyle(row)}>
               <RowFields row={row} stacked={false} />
               <StatusBlock row={row} />
             </div>
