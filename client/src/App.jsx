@@ -19,6 +19,7 @@ import RegisterPage       from "./pages/RegisterPage";
 import ForgotPasswordPage from "./pages/ForgotPasswordPage";
 import ResetPasswordPage  from "./pages/ResetPasswordPage";
 import AcceptInvitePage   from "./pages/AcceptInvitePage";
+import HearingSheet       from "./pages/HearingSheet";
 import ProtectedRoute     from "./components/ProtectedRoute";
 import AdminProtectedRoute from "./components/AdminProtectedRoute";
 import AdminDashboard     from "./pages/AdminDashboard";
@@ -49,6 +50,9 @@ function App() {
         <Route path="/forgot-password"       element={<ForgotPasswordPage />} />
         <Route path="/reset-password/:token" element={<ResetPasswordPage />} />
         <Route path="/accept-invite/:token"  element={<AcceptInvitePage />} />
+
+        {/* ── Public hearing sheet — reached via a one-off bot link, no auth, no Sidebar ── */}
+        <Route path="/sheet/:token"     element={<HearingSheet />} />
 
         {/* ── Admin panel — requires login AND admin role ── */}
         <Route path="/admin" element={<AdminProtectedRoute><AdminLayout /></AdminProtectedRoute>}>
