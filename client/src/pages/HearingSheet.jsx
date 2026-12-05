@@ -45,6 +45,17 @@ const outcomeOptions = [
   { value: "Other", label: "Closed - Other" },
 ];
 
+const stepOptions = ["Notice", "Reply / Written statement", "Evidence", "Arguments", "Orders reserved", "Judgment", "Execution", "Other"];
+const namedStepOptions = stepOptions.filter((s) => s !== "Other");
+
+function currentStepValue(row) {
+  return row.step === "Other" ? (row.stepOther || "").trim() : row.step;
+}
+
+function isDateReady(row) {
+  return !!row.nextDate && row.status !== "saving" && row.status !== "saved" && (row.client || (row.phone || "").length === 10);
+}
+
 function rowCardStyle(row) {
   if (row.closed) return { ...card, background: "#f1f5f9", border: "1.5px solid #cbd5e1" };
   if (row.status === "saved") return { ...card, background: "#f0fdf4", border: "1.5px solid #86efac" };
@@ -85,26 +96,34 @@ export default function HearingSheet() {
       }
       setLawyer(data.lawyer || "");
       setCases(
-        (data.cases || []).map((c) => ({
-          id: c.id,
-          caseNumber: c.caseNumber,
-          caseTitle: c.caseTitle,
-          hearingDate: c.hearingDate,
-          client: c.client || null,
-          nextDate: "",
-          name: "",
-          phone: "",
-          outcome: "next",
-          status: "idle",
-          errorMsg: null,
-          undoError: null,
-          notifyIn: null,
-          notifyDeadline: null,
-          closed: false,
-          closeReason: null,
-          closeUndoDeadline: null,
-          closeUndoError: null,
-        }))
+        (data.cases || []).map((c) => {
+          const stage = c.stage || "";
+          const matched = namedStepOptions.includes(stage);
+          return {
+            id: c.id,
+            caseNumber: c.caseNumber,
+            caseTitle: c.caseTitle,
+            hearingDate: c.hearingDate,
+            client: c.client || null,
+            nextDate: "",
+            name: "",
+            phone: "",
+            outcome: "next",
+            status: "idle",
+            errorMsg: null,
+            undoError: null,
+            notifyIn: null,
+            notifyDeadline: null,
+            closed: false,
+            closeReason: null,
+            closeUndoDeadline: null,
+            closeUndoError: null,
+            step: matched ? stage : "Other",
+            stepOther: matched ? "" : stage,
+            stepStatus: "idle",
+            stepError: null,
+          };
+        })
       );
     } catch {
       setLoadError("Network error — could not load cases.");
@@ -129,43 +148,60 @@ export default function HearingSheet() {
     setCases((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
   }
 
-  async function saveRow(row) {
-    setCaseState(row.id, { status: "saving" });
+  async function saveRow(row, { includeDate, includeStep }) {
+    const body = { caseId: row.id };
+    if (includeDate) {
+      body.nextDate = row.nextDate;
+      body.name = row.client ? row.client.name : row.name;
+      body.phone = row.client ? row.client.phone : row.phone;
+    }
+    if (includeStep) {
+      body.step = currentStepValue(row);
+    }
+    if (includeDate) setCaseState(row.id, { status: "saving" });
+    if (includeStep) setCaseState(row.id, { stepStatus: "saving", stepError: null });
     try {
-      const res = await sheetFetch("/sheet/save", token, {
-        method: "POST",
-        body: JSON.stringify({
-          caseId: row.id,
-          nextDate: row.nextDate,
-          name: row.client ? row.client.name : row.name,
-          phone: row.client ? row.client.phone : row.phone,
-        }),
-      });
+      const res = await sheetFetch("/sheet/save", token, { method: "POST", body: JSON.stringify(body) });
       if (res.status === 401) {
         setExpired(true);
         return;
       }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setCaseState(row.id, { status: "error", errorMsg: data.message || "Save failed." });
+        const msg = data.message || "Save failed.";
+        if (includeDate) setCaseState(row.id, { status: "error", errorMsg: msg });
+        if (includeStep) setCaseState(row.id, { stepStatus: "error", stepError: msg });
         return;
       }
-      setCaseState(row.id, {
-        status: "saved",
-        errorMsg: null,
-        notifyIn: data.notifyIn ?? null,
-        notifyDeadline: data.notifyIn ? Date.now() + data.notifyIn * 1000 : null,
-      });
+      if (includeDate) {
+        setCaseState(row.id, {
+          status: "saved",
+          errorMsg: null,
+          notifyIn: data.notifyIn ?? null,
+          notifyDeadline: data.notifyIn ? Date.now() + data.notifyIn * 1000 : null,
+        });
+      }
+      if (includeStep) {
+        setCaseState(row.id, { stepStatus: "saved", stepError: null });
+      }
     } catch {
-      setCaseState(row.id, { status: "error", errorMsg: "Network error." });
+      const msg = "Network error.";
+      if (includeDate) setCaseState(row.id, { status: "error", errorMsg: msg });
+      if (includeStep) setCaseState(row.id, { stepStatus: "error", stepError: msg });
     }
   }
 
   function maybeAutosave(row) {
-    if (row.closed || row.status === "saving" || row.status === "saved") return;
-    if (!row.nextDate) return;
-    if (!row.client && (row.phone || "").length !== 10) return;
-    saveRow(row);
+    if (row.closed || !isDateReady(row)) return;
+    const stepValue = currentStepValue(row);
+    saveRow(row, { includeDate: true, includeStep: !!stepValue });
+  }
+
+  function maybeAutosaveStep(row) {
+    if (row.closed || row.stepStatus === "saving") return;
+    const stepValue = currentStepValue(row);
+    if (!stepValue) return;
+    saveRow(row, { includeDate: isDateReady(row), includeStep: true });
   }
 
   async function closeCase(row, closeReason) {
@@ -259,6 +295,22 @@ export default function HearingSheet() {
 
   function handleNameChange(row, value) {
     setCaseState(row.id, { name: value });
+  }
+
+  function handleStepChange(row, value) {
+    const updated = { ...row, step: value };
+    setCaseState(row.id, updated);
+    if (value !== "Other") {
+      maybeAutosaveStep(updated);
+    }
+  }
+
+  function handleStepOtherChange(row, value) {
+    setCaseState(row.id, { stepOther: value.slice(0, 60) });
+  }
+
+  function handleStepOtherBlur(row) {
+    maybeAutosaveStep(row);
   }
 
   async function handleUndo(row) {
@@ -358,7 +410,7 @@ export default function HearingSheet() {
   const RowFields = ({ row, stacked }) => {
     const locked = row.closed || row.status === "saved" || row.status === "saving";
     return (
-      <div style={{ display: "grid", gridTemplateColumns: stacked ? "1fr 1fr" : "repeat(7, 1fr)", gap: 10 }}>
+      <div style={{ display: "grid", gridTemplateColumns: stacked ? "1fr 1fr" : "repeat(8, 1fr)", gap: 10 }}>
         <div>
           <label style={label}>Case Number</label>
           <input style={readOnlyFieldStyle} value={row.caseNumber || ""} readOnly disabled />
@@ -398,6 +450,33 @@ export default function HearingSheet() {
             disabled={locked}
             onChange={(e) => handleDateChange(row, e.target.value)}
           />
+        </div>
+        <div style={stacked ? { gridColumn: "1 / -1" } : undefined}>
+          <label style={label}>Next Step</label>
+          <select
+            style={fieldStyle}
+            value={row.step}
+            disabled={row.closed}
+            onChange={(e) => handleStepChange(row, e.target.value)}
+          >
+            {stepOptions.map((s) => (
+              <option key={s} value={s}>{s}</option>
+            ))}
+          </select>
+          {row.step === "Other" && (
+            <input
+              type="text"
+              style={{ ...fieldStyle, marginTop: 6 }}
+              value={row.stepOther}
+              disabled={row.closed}
+              maxLength={60}
+              placeholder="Describe the step (max 60 chars)"
+              onChange={(e) => handleStepOtherChange(row, e.target.value)}
+              onBlur={() => handleStepOtherBlur(row)}
+            />
+          )}
+          {row.stepStatus === "saved" && <div style={{ fontSize: 11, color: "#15803d", marginTop: 4 }}>✓ Saved</div>}
+          {row.stepStatus === "error" && <div style={{ fontSize: 11, color: "#b91c1c", marginTop: 4 }}>⚠️ {row.stepError}</div>}
         </div>
         <div>
           <label style={label}>Client Name</label>
@@ -460,8 +539,8 @@ export default function HearingSheet() {
         </div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 10, padding: "0 14px" }}>
-            {["Case Number", "Title", "Today's Hearing", "Outcome", "Next Hearing", "Client Name", "Client Phone"].map((h) => (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(8, 1fr)", gap: 10, padding: "0 14px" }}>
+            {["Case Number", "Title", "Today's Hearing", "Outcome", "Next Hearing", "Next Step", "Client Name", "Client Phone"].map((h) => (
               <div key={h} style={label}>{h}</div>
             ))}
           </div>
