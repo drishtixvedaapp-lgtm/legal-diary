@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { getCaseFilterOptions, getFilteredCases } from "../services/caseBrowseService";
 import { Link } from "react-router-dom";
 import useIsMobile from "../hooks/useIsMobile";
+import API from "../services/api";
 
 const selectStyle = {
   padding: "9px 12px", borderRadius: 9, border: "1.5px solid #e2e8f0",
@@ -16,6 +17,8 @@ const CaseBrowser = () => {
   const [filters, setFilters] = useState({ courtName: "", caseType: "", status: "", lawyerRepresents: "", hasClientPhone: "", search: "" });
   const [cases, setCases] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState("");
 
   useEffect(() => {
     getCaseFilterOptions().then(setOptions).catch(() => {});
@@ -45,6 +48,29 @@ const CaseBrowser = () => {
     const cleared = { courtName: "", caseType: "", status: "", lawyerRepresents: "", hasClientPhone: "", search: "" };
     setFilters(cleared);
     runSearch(cleared);
+  };
+
+  const handleExport = async () => {
+    setExporting(true);
+    setExportError("");
+    try {
+      const params = {};
+      Object.entries(filters).forEach(([key, value]) => { if (value) params[key] = value; });
+      const response = await API.get("/export/cases", { params, responseType: "blob" });
+      const url = window.URL.createObjectURL(response.data);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "VakilSummons-cases.xlsx";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (e) {
+      console.error("Export failed:", e);
+      setExportError(e.response?.data?.message || "Export failed. Please try again.");
+    } finally {
+      setExporting(false);
+    }
   };
 
   const sel = (name, placeholderLabel, optionList) => (
@@ -91,7 +117,11 @@ const CaseBrowser = () => {
           <button onClick={clearFilters} style={{ padding: "9px 16px", minHeight: isMobile ? 44 : "auto", borderRadius: 9, border: "1.5px solid #e2e8f0", background: "#f8fafc", color: "#64748b", fontWeight: 600, fontSize: 13, cursor: "pointer", fontFamily: "inherit", whiteSpace: "nowrap" }}>
             Clear filters
           </button>
+          <button onClick={handleExport} disabled={exporting} style={{ padding: "9px 16px", minHeight: isMobile ? 44 : "auto", borderRadius: 9, border: "1.5px solid #e2e8f0", background: exporting ? "#f8fafc" : "#fff", color: "#15803d", fontWeight: 600, fontSize: 13, cursor: exporting ? "not-allowed" : "pointer", fontFamily: "inherit", whiteSpace: "nowrap", opacity: exporting ? 0.7 : 1 }}>
+            {exporting ? "Preparing…" : "📥 Export to Excel"}
+          </button>
         </div>
+        {exportError && <p style={{ color: "#b91c1c", fontSize: 12.5, marginTop: 10, marginBottom: 0 }}>⚠️ {exportError}</p>}
       </div>
 
       {/* Summary bar */}

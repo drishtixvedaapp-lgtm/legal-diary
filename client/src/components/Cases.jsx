@@ -5,6 +5,7 @@ import { useNavigate, useLocation } from "react-router-dom";
 import { getClients, createClient } from "../services/clientService";
 import { isAdmin } from "../utils/roleHelper";
 import useIsMobile from "../hooks/useIsMobile";
+import API from "../services/api";
 
 // Case prefix options
 const casePrefixes = ["A","FA","RP","CC","AEA","WP","OS","CS","CRP","EP","AS","MA","SA","IA","Other"];
@@ -421,6 +422,8 @@ const Cases = () => {
   const [showClientModal, setShowClientModal] = useState(false);
   const [dupCheck,        setDupCheck]        = useState({ checking:false, exists:false, caseTitle:null });
   const [page,            setPage]            = useState(1);
+  const [exporting,       setExporting]       = useState(false);
+  const [exportError,     setExportError]     = useState("");
 
   // Pre-fill date from calendar
   useEffect(() => {
@@ -574,6 +577,31 @@ const Cases = () => {
     } catch(e) {
       alert(e.response?.data?.message || "Failed to save case");
     } finally { setSubmitting(false); }
+  };
+
+  const handleExport = async () => {
+    setExporting(true);
+    setExportError("");
+    try {
+      const params = {};
+      if (search.trim()) params.search = search.trim();
+      if (statusFilter !== "All") params.status = statusFilter;
+      if (caseTypeFilter !== "All") params.caseType = caseTypeFilter;
+      const response = await API.get("/export/cases", { params, responseType: "blob" });
+      const url = window.URL.createObjectURL(response.data);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "VakilSummons-cases.xlsx";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (e) {
+      console.error("Export failed:", e);
+      setExportError(e.response?.data?.message || "Export failed. Please try again.");
+    } finally {
+      setExporting(false);
+    }
   };
 
   const filtered = useMemo(() => cases.filter(c => {
@@ -800,7 +828,11 @@ const Cases = () => {
               );
             })}
           </div>
+          <button onClick={handleExport} disabled={exporting} style={{ padding:"9px 16px", minHeight: isMobile ? 44 : "auto", borderRadius:9, border:"1.5px solid #e2e8f0", background: exporting ? "#f8fafc" : "#fff", color:"#15803d", fontWeight:600, fontSize:13, cursor: exporting ? "not-allowed" : "pointer", fontFamily:"inherit", whiteSpace:"nowrap", opacity: exporting ? 0.7 : 1 }}>
+            {exporting ? "Preparing…" : "📥 Export to Excel"}
+          </button>
         </div>
+        {exportError && <p style={{ color:"#b91c1c", fontSize:12.5, margin:"-4px 0 10px", fontWeight:500 }}>⚠️ {exportError}</p>}
 
         {/* Case type filter */}
         <div style={{ display:"flex", gap:8, marginBottom:20, overflowX:"auto", paddingBottom:4 }}>
