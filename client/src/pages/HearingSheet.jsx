@@ -68,6 +68,155 @@ function remainingSecondsFor(deadline) {
   return Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
 }
 
+// Defined at module scope (not inside HearingSheet) so these keep the same
+// component identity across renders. When a component is instead defined
+// inside a parent's body, it's recreated as a new function every render —
+// React then treats its elements as a new type and remounts the DOM nodes
+// underneath, which drops focus (and closes the mobile keyboard) after every
+// keystroke in RowFields' inputs.
+const StatusBlock = ({ row, onReopen, onUndo }) => {
+  if (row.closed) {
+    const remaining = remainingSecondsFor(row.closeUndoDeadline);
+    return (
+      <div style={{ fontSize: 12, color: "#475569", marginTop: 6 }}>
+        ⚪ Closed - {row.closeReason}
+        {remaining > 0 && (
+          <>
+            {" "}—{" "}
+            <button onClick={() => onReopen(row)} style={undoButtonStyle}>
+              Undo
+            </button>
+          </>
+        )}
+        {row.closeUndoError && <div style={{ color: "#b91c1c", marginTop: 4 }}>{row.closeUndoError}</div>}
+      </div>
+    );
+  }
+  if (row.status === "error") {
+    return <div style={{ fontSize: 12, color: "#b91c1c", marginTop: 6 }}>⚠️ {row.errorMsg}</div>;
+  }
+  if (row.status === "saved") {
+    const remaining = remainingSecondsFor(row.notifyDeadline);
+    return (
+      <div style={{ fontSize: 12, color: "#15803d", marginTop: 6 }}>
+        ✅ Saved
+        {remaining > 0 && (
+          <>
+            {" "}· Client will be notified in {remaining}s —{" "}
+            <button onClick={() => onUndo(row)} style={undoButtonStyle}>
+              Undo
+            </button>
+          </>
+        )}
+        {row.undoError && <div style={{ color: "#b91c1c", marginTop: 4 }}>{row.undoError}</div>}
+      </div>
+    );
+  }
+  if (row.status === "saving") {
+    return <div style={{ fontSize: 12, color: "#64748b", marginTop: 6 }}>Saving…</div>;
+  }
+  if (row.nextDate && !row.client && (row.phone || "").length < 10) {
+    return <div style={{ fontSize: 12, color: "#b45309", marginTop: 6 }}>⚠️ Needs phone</div>;
+  }
+  return null;
+};
+
+const RowFields = ({ row, stacked, onOutcomeChange, onDateChange, onStepChange, onStepOtherChange, onStepOtherBlur, onNameChange, onPhoneChange }) => {
+  const locked = row.closed || row.status === "saved" || row.status === "saving";
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: stacked ? "1fr 1fr" : "repeat(8, 1fr)", gap: 10 }}>
+      <div>
+        <label style={label}>Case Number</label>
+        <input style={readOnlyFieldStyle} value={row.caseNumber || ""} readOnly disabled />
+      </div>
+      <div style={stacked ? { gridColumn: "1 / -1" } : undefined}>
+        <label style={label}>Title</label>
+        <input style={readOnlyFieldStyle} value={row.caseTitle || ""} readOnly disabled />
+      </div>
+      <div>
+        <label style={label}>Today's Hearing</label>
+        <input
+          style={readOnlyFieldStyle}
+          value={row.hearingDate ? new Date(row.hearingDate).toLocaleDateString("en-IN") : "—"}
+          readOnly
+          disabled
+        />
+      </div>
+      <div>
+        <label style={label}>Outcome</label>
+        <select
+          style={fieldStyle}
+          value={row.outcome}
+          disabled={row.closed || row.status === "saving"}
+          onChange={(e) => onOutcomeChange(row, e.target.value)}
+        >
+          {outcomeOptions.map((o) => (
+            <option key={o.value} value={o.value}>{o.label}</option>
+          ))}
+        </select>
+      </div>
+      <div>
+        <label style={label}>Next Hearing</label>
+        <input
+          type="date"
+          style={fieldStyle}
+          value={row.nextDate}
+          disabled={locked}
+          onChange={(e) => onDateChange(row, e.target.value)}
+        />
+      </div>
+      <div style={stacked ? { gridColumn: "1 / -1" } : undefined}>
+        <label style={label}>Next Step</label>
+        <select
+          style={fieldStyle}
+          value={row.step}
+          disabled={row.closed}
+          onChange={(e) => onStepChange(row, e.target.value)}
+        >
+          {stepOptions.map((s) => (
+            <option key={s} value={s}>{s}</option>
+          ))}
+        </select>
+        {row.step === "Other" && (
+          <input
+            type="text"
+            style={{ ...fieldStyle, marginTop: 6 }}
+            value={row.stepOther}
+            disabled={row.closed}
+            maxLength={60}
+            placeholder="Describe the step (max 60 chars)"
+            onChange={(e) => onStepOtherChange(row, e.target.value)}
+            onBlur={() => onStepOtherBlur(row)}
+          />
+        )}
+        {row.stepStatus === "saved" && <div style={{ fontSize: 11, color: "#15803d", marginTop: 4 }}>✓ Saved</div>}
+        {row.stepStatus === "error" && <div style={{ fontSize: 11, color: "#b91c1c", marginTop: 4 }}>⚠️ {row.stepError}</div>}
+      </div>
+      <div>
+        <label style={label}>Client Name</label>
+        <input
+          style={row.client ? readOnlyFieldStyle : fieldStyle}
+          value={row.client ? row.client.name : row.name}
+          disabled={!!row.client || locked}
+          onChange={(e) => onNameChange(row, e.target.value)}
+          placeholder={row.client ? "" : "Client name"}
+        />
+      </div>
+      <div>
+        <label style={label}>Client Phone</label>
+        <input
+          style={row.client ? readOnlyFieldStyle : fieldStyle}
+          value={row.client ? row.client.phone : row.phone}
+          disabled={!!row.client || locked}
+          onChange={(e) => onPhoneChange(row, e.target.value)}
+          placeholder={row.client ? "" : "10-digit phone"}
+          inputMode="numeric"
+        />
+      </div>
+    </div>
+  );
+};
+
 export default function HearingSheet() {
   const { token } = useParams();
   const isMobile = useIsMobile();
@@ -360,149 +509,6 @@ export default function HearingSheet() {
     (c) => !c.closed && c.status !== "saved" && c.nextDate && !c.client && (c.phone || "").length < 10
   ).length;
 
-  const StatusBlock = ({ row }) => {
-    if (row.closed) {
-      const remaining = remainingSecondsFor(row.closeUndoDeadline);
-      return (
-        <div style={{ fontSize: 12, color: "#475569", marginTop: 6 }}>
-          ⚪ Closed - {row.closeReason}
-          {remaining > 0 && (
-            <>
-              {" "}—{" "}
-              <button onClick={() => handleReopen(row)} style={undoButtonStyle}>
-                Undo
-              </button>
-            </>
-          )}
-          {row.closeUndoError && <div style={{ color: "#b91c1c", marginTop: 4 }}>{row.closeUndoError}</div>}
-        </div>
-      );
-    }
-    if (row.status === "error") {
-      return <div style={{ fontSize: 12, color: "#b91c1c", marginTop: 6 }}>⚠️ {row.errorMsg}</div>;
-    }
-    if (row.status === "saved") {
-      const remaining = remainingSecondsFor(row.notifyDeadline);
-      return (
-        <div style={{ fontSize: 12, color: "#15803d", marginTop: 6 }}>
-          ✅ Saved
-          {remaining > 0 && (
-            <>
-              {" "}· Client will be notified in {remaining}s —{" "}
-              <button onClick={() => handleUndo(row)} style={undoButtonStyle}>
-                Undo
-              </button>
-            </>
-          )}
-          {row.undoError && <div style={{ color: "#b91c1c", marginTop: 4 }}>{row.undoError}</div>}
-        </div>
-      );
-    }
-    if (row.status === "saving") {
-      return <div style={{ fontSize: 12, color: "#64748b", marginTop: 6 }}>Saving…</div>;
-    }
-    if (row.nextDate && !row.client && (row.phone || "").length < 10) {
-      return <div style={{ fontSize: 12, color: "#b45309", marginTop: 6 }}>⚠️ Needs phone</div>;
-    }
-    return null;
-  };
-
-  const RowFields = ({ row, stacked }) => {
-    const locked = row.closed || row.status === "saved" || row.status === "saving";
-    return (
-      <div style={{ display: "grid", gridTemplateColumns: stacked ? "1fr 1fr" : "repeat(8, 1fr)", gap: 10 }}>
-        <div>
-          <label style={label}>Case Number</label>
-          <input style={readOnlyFieldStyle} value={row.caseNumber || ""} readOnly disabled />
-        </div>
-        <div style={stacked ? { gridColumn: "1 / -1" } : undefined}>
-          <label style={label}>Title</label>
-          <input style={readOnlyFieldStyle} value={row.caseTitle || ""} readOnly disabled />
-        </div>
-        <div>
-          <label style={label}>Today's Hearing</label>
-          <input
-            style={readOnlyFieldStyle}
-            value={row.hearingDate ? new Date(row.hearingDate).toLocaleDateString("en-IN") : "—"}
-            readOnly
-            disabled
-          />
-        </div>
-        <div>
-          <label style={label}>Outcome</label>
-          <select
-            style={fieldStyle}
-            value={row.outcome}
-            disabled={row.closed || row.status === "saving"}
-            onChange={(e) => handleOutcomeChange(row, e.target.value)}
-          >
-            {outcomeOptions.map((o) => (
-              <option key={o.value} value={o.value}>{o.label}</option>
-            ))}
-          </select>
-        </div>
-        <div>
-          <label style={label}>Next Hearing</label>
-          <input
-            type="date"
-            style={fieldStyle}
-            value={row.nextDate}
-            disabled={locked}
-            onChange={(e) => handleDateChange(row, e.target.value)}
-          />
-        </div>
-        <div style={stacked ? { gridColumn: "1 / -1" } : undefined}>
-          <label style={label}>Next Step</label>
-          <select
-            style={fieldStyle}
-            value={row.step}
-            disabled={row.closed}
-            onChange={(e) => handleStepChange(row, e.target.value)}
-          >
-            {stepOptions.map((s) => (
-              <option key={s} value={s}>{s}</option>
-            ))}
-          </select>
-          {row.step === "Other" && (
-            <input
-              type="text"
-              style={{ ...fieldStyle, marginTop: 6 }}
-              value={row.stepOther}
-              disabled={row.closed}
-              maxLength={60}
-              placeholder="Describe the step (max 60 chars)"
-              onChange={(e) => handleStepOtherChange(row, e.target.value)}
-              onBlur={() => handleStepOtherBlur(row)}
-            />
-          )}
-          {row.stepStatus === "saved" && <div style={{ fontSize: 11, color: "#15803d", marginTop: 4 }}>✓ Saved</div>}
-          {row.stepStatus === "error" && <div style={{ fontSize: 11, color: "#b91c1c", marginTop: 4 }}>⚠️ {row.stepError}</div>}
-        </div>
-        <div>
-          <label style={label}>Client Name</label>
-          <input
-            style={row.client ? readOnlyFieldStyle : fieldStyle}
-            value={row.client ? row.client.name : row.name}
-            disabled={!!row.client || locked}
-            onChange={(e) => handleNameChange(row, e.target.value)}
-            placeholder={row.client ? "" : "Client name"}
-          />
-        </div>
-        <div>
-          <label style={label}>Client Phone</label>
-          <input
-            style={row.client ? readOnlyFieldStyle : fieldStyle}
-            value={row.client ? row.client.phone : row.phone}
-            disabled={!!row.client || locked}
-            onChange={(e) => handlePhoneChange(row, e.target.value)}
-            placeholder={row.client ? "" : "10-digit phone"}
-            inputMode="numeric"
-          />
-        </div>
-      </div>
-    );
-  };
-
   return (
     <div style={{ maxWidth: 1100, margin: "0 auto", padding: "24px 16px" }}>
       <h2 style={{ fontSize: 22, fontWeight: 800, color: "#0f172a", marginBottom: 4 }}>📋 Hearing Sheet</h2>
@@ -532,8 +538,18 @@ export default function HearingSheet() {
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           {cases.map((row) => (
             <div key={row.id} style={rowCardStyle(row)}>
-              <RowFields row={row} stacked />
-              <StatusBlock row={row} />
+              <RowFields
+                row={row}
+                stacked
+                onOutcomeChange={handleOutcomeChange}
+                onDateChange={handleDateChange}
+                onStepChange={handleStepChange}
+                onStepOtherChange={handleStepOtherChange}
+                onStepOtherBlur={handleStepOtherBlur}
+                onNameChange={handleNameChange}
+                onPhoneChange={handlePhoneChange}
+              />
+              <StatusBlock row={row} onReopen={handleReopen} onUndo={handleUndo} />
             </div>
           ))}
         </div>
@@ -546,8 +562,18 @@ export default function HearingSheet() {
           </div>
           {cases.map((row) => (
             <div key={row.id} style={rowCardStyle(row)}>
-              <RowFields row={row} stacked={false} />
-              <StatusBlock row={row} />
+              <RowFields
+                row={row}
+                stacked={false}
+                onOutcomeChange={handleOutcomeChange}
+                onDateChange={handleDateChange}
+                onStepChange={handleStepChange}
+                onStepOtherChange={handleStepOtherChange}
+                onStepOtherBlur={handleStepOtherBlur}
+                onNameChange={handleNameChange}
+                onPhoneChange={handlePhoneChange}
+              />
+              <StatusBlock row={row} onReopen={handleReopen} onUndo={handleUndo} />
             </div>
           ))}
         </div>
