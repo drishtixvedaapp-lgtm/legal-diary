@@ -36,6 +36,66 @@ const fieldStyle = {
 const readOnlyFieldStyle = { ...fieldStyle, background: "#f8fafc", color: "#64748b" };
 const undoButtonStyle = { border: "none", background: "none", color: "#2563eb", fontWeight: 700, cursor: "pointer", padding: 0, fontSize: 12, fontFamily: "inherit" };
 
+function tabButtonStyle(active) {
+  return {
+    padding: "8px 16px", borderRadius: 8, border: "1.5px solid " + (active ? "#2563eb" : "#e2e8f0"),
+    background: active ? "#2563eb" : "#fff", color: active ? "#fff" : "#475569",
+    fontWeight: 700, fontSize: 13, cursor: "pointer", fontFamily: "inherit",
+  };
+}
+
+function subTabButtonStyle(active) {
+  return {
+    padding: "6px 12px", borderRadius: 7, border: "1.5px solid " + (active ? "#0ea5e9" : "#e2e8f0"),
+    background: active ? "#0ea5e9" : "#fff", color: active ? "#fff" : "#475569",
+    fontWeight: 600, fontSize: 12, cursor: "pointer", fontFamily: "inherit",
+  };
+}
+
+const OVERDUE_BANDS = [
+  { value: "recent", label: "Last 30 days" },
+  { value: "mid", label: "31-90 days" },
+  { value: "old", label: "Older than 90 days" },
+];
+const OVERDUE_PAGE_SIZE = 50;
+
+// Shared by the Today list (GET /sheet/cases?date=) and the Overdue list
+// (GET /sheet/cases?overdue=1&band=) so both produce rows RowFields/StatusBlock
+// understand the same way. `overdue` flags rows that came from the Overdue
+// tab so save/notify logic (and only that logic) can branch on it.
+function mapCaseToRow(c, overdue = false) {
+  const stage = c.stage || "";
+  const matched = namedStepOptions.includes(stage);
+  return {
+    id: c.id,
+    caseNumber: c.caseNumber,
+    caseTitle: c.caseTitle,
+    hearingDate: c.hearingDate,
+    client: c.client || null,
+    nextDate: "",
+    name: "",
+    phone: "",
+    outcome: "next",
+    status: "idle",
+    errorMsg: null,
+    undoError: null,
+    notifyIn: null,
+    notifyDeadline: null,
+    closed: false,
+    closeReason: null,
+    closeUndoDeadline: null,
+    closeUndoError: null,
+    step: matched ? stage : "Other",
+    stepOther: matched ? "" : stage,
+    stepStatus: "idle",
+    stepError: null,
+    overdue,
+    lastSavedNotify: null,
+    notifySendStatus: "idle",
+    notifySendError: null,
+  };
+}
+
 const outcomeOptions = [
   { value: "next", label: "Next hearing" },
   { value: "Allowed", label: "Disposed - Allowed" },
@@ -74,7 +134,36 @@ function remainingSecondsFor(deadline) {
 // React then treats its elements as a new type and remounts the DOM nodes
 // underneath, which drops focus (and closes the mobile keyboard) after every
 // keystroke in RowFields' inputs.
-const StatusBlock = ({ row, onReopen, onUndo }) => {
+// Copies the case number for pasting into e-Jagriti search. Defined at
+// module scope for the same reason as StatusBlock/RowFields above.
+const CopyButton = ({ text }) => {
+  const [copied, setCopied] = useState(false);
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const el = document.createElement("textarea");
+      el.value = text;
+      document.body.appendChild(el);
+      el.select();
+      try {
+        document.execCommand("copy");
+      } catch {
+        // Best-effort fallback; ignore if the browser also blocks this.
+      }
+      document.body.removeChild(el);
+    }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  }
+  return (
+    <button type="button" onClick={handleCopy} style={{ ...undoButtonStyle, marginLeft: 6, whiteSpace: "nowrap" }}>
+      {copied ? "Copied" : "Copy"}
+    </button>
+  );
+};
+
+const StatusBlock = ({ row, onReopen, onUndo, onSendToClient }) => {
   if (row.closed) {
     const remaining = remainingSecondsFor(row.closeUndoDeadline);
     return (
@@ -96,6 +185,30 @@ const StatusBlock = ({ row, onReopen, onUndo }) => {
     return <div style={{ fontSize: 12, color: "#b91c1c", marginTop: 6 }}>⚠️ {row.errorMsg}</div>;
   }
   if (row.status === "saved") {
+    if (row.overdue && row.lastSavedNotify === false) {
+      const hasPhone = row.client ? !!row.client.phone : (row.phone || "").length === 10;
+      return (
+        <div style={{ fontSize: 12, color: "#15803d", marginTop: 6 }}>
+          ✅ Saved - client not notified
+          {hasPhone && row.notifySendStatus !== "sent" && (
+            <>
+              {" "}—{" "}
+              <button
+                onClick={() => onSendToClient(row)}
+                disabled={row.notifySendStatus === "sending"}
+                style={undoButtonStyle}
+              >
+                {row.notifySendStatus === "sending" ? "Sending…" : "Send to client"}
+              </button>
+            </>
+          )}
+          {row.notifySendStatus === "sent" && <> — Sent to client</>}
+          {row.notifySendStatus === "error" && (
+            <div style={{ color: "#b91c1c", marginTop: 4 }}>{row.notifySendError}</div>
+          )}
+        </div>
+      );
+    }
     const remaining = remainingSecondsFor(row.notifyDeadline);
     return (
       <div style={{ fontSize: 12, color: "#15803d", marginTop: 6 }}>
@@ -121,13 +234,16 @@ const StatusBlock = ({ row, onReopen, onUndo }) => {
   return null;
 };
 
-const RowFields = ({ row, stacked, onOutcomeChange, onDateChange, onStepChange, onStepOtherChange, onStepOtherBlur, onNameChange, onPhoneChange }) => {
+const RowFields = ({ row, stacked, overdueMode, onOutcomeChange, onDateChange, onStepChange, onStepOtherChange, onStepOtherBlur, onNameChange, onPhoneChange }) => {
   const locked = row.closed || row.status === "saved" || row.status === "saving";
   return (
     <div style={{ display: "grid", gridTemplateColumns: stacked ? "1fr 1fr" : "repeat(8, 1fr)", gap: 10 }}>
       <div>
         <label style={label}>Case Number</label>
-        <input style={readOnlyFieldStyle} value={row.caseNumber || ""} readOnly disabled />
+        <div style={{ display: "flex", alignItems: "center" }}>
+          <input style={{ ...readOnlyFieldStyle, flex: 1 }} value={row.caseNumber || ""} readOnly disabled />
+          {overdueMode && <CopyButton text={row.caseNumber || ""} />}
+        </div>
       </div>
       <div style={stacked ? { gridColumn: "1 / -1" } : undefined}>
         <label style={label}>Title</label>
@@ -229,6 +345,17 @@ export default function HearingSheet() {
   const [expired, setExpired] = useState(false);
   const [, setTick] = useState(0);
 
+  const [view, setView] = useState("today");
+  const [band, setBand] = useState("recent");
+  const [overdueCases, setOverdueCases] = useState([]);
+  const [overdueLoading, setOverdueLoading] = useState(false);
+  const [overdueLoadError, setOverdueLoadError] = useState(null);
+  const [overdueSkip, setOverdueSkip] = useState(0);
+  const [bandTotals, setBandTotals] = useState({ recent: null, mid: null, old: null });
+  // Intentionally never persisted (no state storage, no localStorage): the
+  // switch must default to off every time the page loads.
+  const [notifyEnabled, setNotifyEnabled] = useState(false);
+
   async function loadCases(d) {
     setLoading(true);
     setLoadError(null);
@@ -244,40 +371,43 @@ export default function HearingSheet() {
         return;
       }
       setLawyer(data.lawyer || "");
-      setCases(
-        (data.cases || []).map((c) => {
-          const stage = c.stage || "";
-          const matched = namedStepOptions.includes(stage);
-          return {
-            id: c.id,
-            caseNumber: c.caseNumber,
-            caseTitle: c.caseTitle,
-            hearingDate: c.hearingDate,
-            client: c.client || null,
-            nextDate: "",
-            name: "",
-            phone: "",
-            outcome: "next",
-            status: "idle",
-            errorMsg: null,
-            undoError: null,
-            notifyIn: null,
-            notifyDeadline: null,
-            closed: false,
-            closeReason: null,
-            closeUndoDeadline: null,
-            closeUndoError: null,
-            step: matched ? stage : "Other",
-            stepOther: matched ? "" : stage,
-            stepStatus: "idle",
-            stepError: null,
-          };
-        })
-      );
+      setCases((data.cases || []).map((c) => mapCaseToRow(c, false)));
     } catch {
       setLoadError("Network error — could not load cases.");
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function loadOverdueCases(bandValue, skip, append) {
+    setOverdueLoading(true);
+    setOverdueLoadError(null);
+    try {
+      const res = await sheetFetch(
+        `/sheet/cases?overdue=1&band=${bandValue}&limit=${OVERDUE_PAGE_SIZE}&skip=${skip}`,
+        token
+      );
+      if (res.status === 401) {
+        setExpired(true);
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setOverdueLoadError(data.message || "Failed to load overdue cases.");
+        return;
+      }
+      if (data.lawyer) setLawyer(data.lawyer);
+      const mapped = (data.cases || []).map((c) => mapCaseToRow(c, true));
+      setOverdueCases((prev) => (append ? [...prev, ...mapped] : mapped));
+      setBandTotals((prev) => ({
+        ...prev,
+        [bandValue]: typeof data.total === "number" ? data.total : mapped.length,
+      }));
+      setOverdueSkip(skip + mapped.length);
+    } catch {
+      setOverdueLoadError("Network error — could not load overdue cases.");
+    } finally {
+      setOverdueLoading(false);
     }
   }
 
@@ -287,17 +417,39 @@ export default function HearingSheet() {
   }, [date]);
 
   useEffect(() => {
-    const anyPending = cases.some((c) => c.notifyDeadline || c.closeUndoDeadline);
+    if (view !== "overdue") return;
+    loadOverdueCases(band, 0, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, band]);
+
+  useEffect(() => {
+    const anyPending =
+      cases.some((c) => c.notifyDeadline || c.closeUndoDeadline) ||
+      overdueCases.some((c) => c.notifyDeadline || c.closeUndoDeadline);
     if (!anyPending) return;
     const id = setInterval(() => setTick((t) => t + 1), 1000);
     return () => clearInterval(id);
-  }, [cases]);
+  }, [cases, overdueCases]);
 
   function setCaseState(id, patch) {
     setCases((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
   }
 
+  function setOverdueCaseState(id, patch) {
+    setOverdueCases((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+  }
+
+  // Dispatches to whichever list (today vs overdue) the row came from, so
+  // the same handlers below work unchanged for both views.
+  function updateRowState(row, patch) {
+    if (row.overdue) setOverdueCaseState(row.id, patch);
+    else setCaseState(row.id, patch);
+  }
+
   async function saveRow(row, { includeDate, includeStep }) {
+    // Capture notify at request time, not response time, so a mid-flight
+    // switch toggle doesn't change what this particular save reports.
+    const notify = row.overdue ? notifyEnabled : undefined;
     const body = { caseId: row.id };
     if (includeDate) {
       body.nextDate = row.nextDate;
@@ -307,8 +459,11 @@ export default function HearingSheet() {
     if (includeStep) {
       body.step = currentStepValue(row);
     }
-    if (includeDate) setCaseState(row.id, { status: "saving" });
-    if (includeStep) setCaseState(row.id, { stepStatus: "saving", stepError: null });
+    if (row.overdue) {
+      body.notify = notify;
+    }
+    if (includeDate) updateRowState(row, { status: "saving" });
+    if (includeStep) updateRowState(row, { stepStatus: "saving", stepError: null });
     try {
       const res = await sheetFetch("/sheet/save", token, { method: "POST", body: JSON.stringify(body) });
       if (res.status === 401) {
@@ -318,25 +473,60 @@ export default function HearingSheet() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         const msg = data.message || "Save failed.";
-        if (includeDate) setCaseState(row.id, { status: "error", errorMsg: msg });
-        if (includeStep) setCaseState(row.id, { stepStatus: "error", stepError: msg });
+        if (includeDate) updateRowState(row, { status: "error", errorMsg: msg });
+        if (includeStep) updateRowState(row, { stepStatus: "error", stepError: msg });
         return;
       }
       if (includeDate) {
-        setCaseState(row.id, {
-          status: "saved",
-          errorMsg: null,
-          notifyIn: data.notifyIn ?? null,
-          notifyDeadline: data.notifyIn ? Date.now() + data.notifyIn * 1000 : null,
-        });
+        if (row.overdue && !notify) {
+          updateRowState(row, {
+            status: "saved",
+            errorMsg: null,
+            lastSavedNotify: false,
+            notifyIn: null,
+            notifyDeadline: null,
+            notifySendStatus: "idle",
+            notifySendError: null,
+          });
+        } else {
+          updateRowState(row, {
+            status: "saved",
+            errorMsg: null,
+            lastSavedNotify: row.overdue ? true : null,
+            notifyIn: data.notifyIn ?? null,
+            notifyDeadline: data.notifyIn ? Date.now() + data.notifyIn * 1000 : null,
+          });
+        }
       }
       if (includeStep) {
-        setCaseState(row.id, { stepStatus: "saved", stepError: null });
+        updateRowState(row, { stepStatus: "saved", stepError: null });
       }
     } catch {
       const msg = "Network error.";
-      if (includeDate) setCaseState(row.id, { status: "error", errorMsg: msg });
-      if (includeStep) setCaseState(row.id, { stepStatus: "error", stepError: msg });
+      if (includeDate) updateRowState(row, { status: "error", errorMsg: msg });
+      if (includeStep) updateRowState(row, { stepStatus: "error", stepError: msg });
+    }
+  }
+
+  async function handleSendToClient(row) {
+    updateRowState(row, { notifySendStatus: "sending", notifySendError: null });
+    try {
+      const res = await sheetFetch("/sheet/notify", token, {
+        method: "POST",
+        body: JSON.stringify({ caseId: row.id }),
+      });
+      if (res.status === 401) {
+        setExpired(true);
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        updateRowState(row, { notifySendStatus: "error", notifySendError: data.message || "Failed to send." });
+        return;
+      }
+      updateRowState(row, { notifySendStatus: "sent", notifySendError: null });
+    } catch {
+      updateRowState(row, { notifySendStatus: "error", notifySendError: "Network error." });
     }
   }
 
@@ -354,22 +544,21 @@ export default function HearingSheet() {
   }
 
   async function closeCase(row, closeReason) {
-    setCaseState(row.id, { status: "saving", errorMsg: null });
+    updateRowState(row, { status: "saving", errorMsg: null });
     try {
-      const res = await sheetFetch("/sheet/save", token, {
-        method: "POST",
-        body: JSON.stringify({ caseId: row.id, closeReason }),
-      });
+      const body = { caseId: row.id, closeReason };
+      if (row.overdue) body.notify = notifyEnabled;
+      const res = await sheetFetch("/sheet/save", token, { method: "POST", body: JSON.stringify(body) });
       if (res.status === 401) {
         setExpired(true);
         return;
       }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setCaseState(row.id, { status: "error", errorMsg: data.message || "Failed to close case.", outcome: "next" });
+        updateRowState(row, { status: "error", errorMsg: data.message || "Failed to close case.", outcome: "next" });
         return;
       }
-      setCaseState(row.id, {
+      updateRowState(row, {
         status: "closed",
         closed: true,
         closeReason,
@@ -378,21 +567,21 @@ export default function HearingSheet() {
         closeUndoError: null,
       });
     } catch {
-      setCaseState(row.id, { status: "error", errorMsg: "Network error.", outcome: "next" });
+      updateRowState(row, { status: "error", errorMsg: "Network error.", outcome: "next" });
     }
   }
 
   function handleOutcomeChange(row, value) {
     if (value === "next") {
-      setCaseState(row.id, { outcome: "next" });
+      updateRowState(row, { outcome: "next" });
       return;
     }
     const confirmed = window.confirm(`Mark this case as disposed (${value})?`);
     if (!confirmed) {
-      setCaseState(row.id, { outcome: "next" });
+      updateRowState(row, { outcome: "next" });
       return;
     }
-    setCaseState(row.id, { outcome: value });
+    updateRowState(row, { outcome: value });
     closeCase(row, value);
   }
 
@@ -408,14 +597,14 @@ export default function HearingSheet() {
       }
       const data = await res.json().catch(() => ({}));
       if (res.status === 409) {
-        setCaseState(row.id, { closeUndoError: data.message || "Cannot undo — already final." });
+        updateRowState(row, { closeUndoError: data.message || "Cannot undo — already final." });
         return;
       }
       if (!res.ok) {
-        setCaseState(row.id, { closeUndoError: data.message || "Reopen failed." });
+        updateRowState(row, { closeUndoError: data.message || "Reopen failed." });
         return;
       }
-      setCaseState(row.id, {
+      updateRowState(row, {
         status: "idle",
         closed: false,
         closeReason: null,
@@ -425,37 +614,37 @@ export default function HearingSheet() {
         errorMsg: null,
       });
     } catch {
-      setCaseState(row.id, { closeUndoError: "Network error." });
+      updateRowState(row, { closeUndoError: "Network error." });
     }
   }
 
   function handleDateChange(row, value) {
     const updated = { ...row, nextDate: value, status: "idle", errorMsg: null };
-    setCaseState(row.id, updated);
+    updateRowState(row, updated);
     maybeAutosave(updated);
   }
 
   function handlePhoneChange(row, raw) {
     const digits = raw.replace(/\D/g, "").slice(0, 10);
     const updated = { ...row, phone: digits, status: "idle", errorMsg: null };
-    setCaseState(row.id, updated);
+    updateRowState(row, updated);
     maybeAutosave(updated);
   }
 
   function handleNameChange(row, value) {
-    setCaseState(row.id, { name: value });
+    updateRowState(row, { name: value });
   }
 
   function handleStepChange(row, value) {
     const updated = { ...row, step: value };
-    setCaseState(row.id, updated);
+    updateRowState(row, updated);
     if (value !== "Other") {
       maybeAutosaveStep(updated);
     }
   }
 
   function handleStepOtherChange(row, value) {
-    setCaseState(row.id, { stepOther: value.slice(0, 60) });
+    updateRowState(row, { stepOther: value.slice(0, 60) });
   }
 
   function handleStepOtherBlur(row) {
@@ -473,15 +662,15 @@ export default function HearingSheet() {
         return;
       }
       if (res.status === 409) {
-        setCaseState(row.id, { undoError: "Already sent — cannot undo." });
+        updateRowState(row, { undoError: "Already sent — cannot undo." });
         return;
       }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setCaseState(row.id, { undoError: data.message || "Undo failed." });
+        updateRowState(row, { undoError: data.message || "Undo failed." });
         return;
       }
-      setCaseState(row.id, {
+      updateRowState(row, {
         status: "idle",
         errorMsg: null,
         undoError: null,
@@ -489,7 +678,7 @@ export default function HearingSheet() {
         notifyDeadline: null,
       });
     } catch {
-      setCaseState(row.id, { undoError: "Network error." });
+      updateRowState(row, { undoError: "Network error." });
     }
   }
 
@@ -509,74 +698,178 @@ export default function HearingSheet() {
     (c) => !c.closed && c.status !== "saved" && c.nextDate && !c.client && (c.phone || "").length < 10
   ).length;
 
+  const overdueTotal = bandTotals[band];
+  const overdueHasMore = overdueLoading ? false : typeof overdueTotal !== "number" || overdueCases.length < overdueTotal;
+
   return (
     <div style={{ maxWidth: 1100, margin: "0 auto", padding: "24px 16px" }}>
       <h2 style={{ fontSize: 22, fontWeight: 800, color: "#0f172a", marginBottom: 4 }}>📋 Hearing Sheet</h2>
       {lawyer && <p style={{ color: "#64748b", fontSize: 14, marginBottom: 20 }}>{lawyer}</p>}
 
-      <div style={{ ...card, marginBottom: 20, display: "flex", flexDirection: isMobile ? "column" : "row", gap: 14, alignItems: isMobile ? "stretch" : "center", justifyContent: "space-between" }}>
-        <div>
-          <label style={label}>Date</label>
-          <input type="date" style={fieldStyle} value={date} onChange={(e) => setDate(e.target.value)} />
-        </div>
-        <div style={{ fontSize: 13, color: "#475569" }}>
-          <strong style={{ color: "#15803d" }}>{doneCount} done</strong>
-          {", "}
-          <strong style={{ color: "#b45309" }}>{needDateCount} need a date</strong>
-          {", "}
-          <strong style={{ color: "#b45309" }}>{needPhoneCount} need a phone</strong>
-        </div>
+      <div style={{ display: "flex", gap: 8, marginBottom: 20 }}>
+        <button onClick={() => setView("today")} style={tabButtonStyle(view === "today")}>Today</button>
+        <button onClick={() => setView("overdue")} style={tabButtonStyle(view === "overdue")}>Overdue</button>
       </div>
 
-      {loading ? (
-        <p style={{ color: "#94a3b8" }}>Loading…</p>
-      ) : loadError ? (
-        <p style={{ color: "#b91c1c" }}>⚠️ {loadError}</p>
-      ) : cases.length === 0 ? (
-        <p style={{ color: "#94a3b8" }}>No cases listed for this date.</p>
-      ) : isMobile ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {cases.map((row) => (
-            <div key={row.id} style={rowCardStyle(row)}>
-              <RowFields
-                row={row}
-                stacked
-                onOutcomeChange={handleOutcomeChange}
-                onDateChange={handleDateChange}
-                onStepChange={handleStepChange}
-                onStepOtherChange={handleStepOtherChange}
-                onStepOtherBlur={handleStepOtherBlur}
-                onNameChange={handleNameChange}
-                onPhoneChange={handlePhoneChange}
-              />
-              <StatusBlock row={row} onReopen={handleReopen} onUndo={handleUndo} />
+      {view === "today" ? (
+        <>
+          <div style={{ ...card, marginBottom: 20, display: "flex", flexDirection: isMobile ? "column" : "row", gap: 14, alignItems: isMobile ? "stretch" : "center", justifyContent: "space-between" }}>
+            <div>
+              <label style={label}>Date</label>
+              <input type="date" style={fieldStyle} value={date} onChange={(e) => setDate(e.target.value)} />
             </div>
-          ))}
-        </div>
+            <div style={{ fontSize: 13, color: "#475569" }}>
+              <strong style={{ color: "#15803d" }}>{doneCount} done</strong>
+              {", "}
+              <strong style={{ color: "#b45309" }}>{needDateCount} need a date</strong>
+              {", "}
+              <strong style={{ color: "#b45309" }}>{needPhoneCount} need a phone</strong>
+            </div>
+          </div>
+
+          {loading ? (
+            <p style={{ color: "#94a3b8" }}>Loading…</p>
+          ) : loadError ? (
+            <p style={{ color: "#b91c1c" }}>⚠️ {loadError}</p>
+          ) : cases.length === 0 ? (
+            <p style={{ color: "#94a3b8" }}>No cases listed for this date.</p>
+          ) : isMobile ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {cases.map((row) => (
+                <div key={row.id} style={rowCardStyle(row)}>
+                  <RowFields
+                    row={row}
+                    stacked
+                    onOutcomeChange={handleOutcomeChange}
+                    onDateChange={handleDateChange}
+                    onStepChange={handleStepChange}
+                    onStepOtherChange={handleStepOtherChange}
+                    onStepOtherBlur={handleStepOtherBlur}
+                    onNameChange={handleNameChange}
+                    onPhoneChange={handlePhoneChange}
+                  />
+                  <StatusBlock row={row} onReopen={handleReopen} onUndo={handleUndo} />
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(8, 1fr)", gap: 10, padding: "0 14px" }}>
+                {["Case Number", "Title", "Today's Hearing", "Outcome", "Next Hearing", "Next Step", "Client Name", "Client Phone"].map((h) => (
+                  <div key={h} style={label}>{h}</div>
+                ))}
+              </div>
+              {cases.map((row) => (
+                <div key={row.id} style={rowCardStyle(row)}>
+                  <RowFields
+                    row={row}
+                    stacked={false}
+                    onOutcomeChange={handleOutcomeChange}
+                    onDateChange={handleDateChange}
+                    onStepChange={handleStepChange}
+                    onStepOtherChange={handleStepOtherChange}
+                    onStepOtherBlur={handleStepOtherBlur}
+                    onNameChange={handleNameChange}
+                    onPhoneChange={handlePhoneChange}
+                  />
+                  <StatusBlock row={row} onReopen={handleReopen} onUndo={handleUndo} />
+                </div>
+              ))}
+            </div>
+          )}
+        </>
       ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(8, 1fr)", gap: 10, padding: "0 14px" }}>
-            {["Case Number", "Title", "Today's Hearing", "Outcome", "Next Hearing", "Next Step", "Client Name", "Client Phone"].map((h) => (
-              <div key={h} style={label}>{h}</div>
+        <>
+          <div style={{ ...card, marginBottom: 16 }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 10, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={notifyEnabled}
+                onChange={(e) => setNotifyEnabled(e.target.checked)}
+                style={{ width: 18, height: 18 }}
+              />
+              <span style={{ fontSize: 14, fontWeight: 700, color: "#0f172a" }}>Send new date to client</span>
+            </label>
+            <p style={{ fontSize: 12, color: "#64748b", marginTop: 6, marginLeft: 28 }}>
+              {notifyEnabled
+                ? "On: the client will be notified of the new date."
+                : "Off: dates are saved only. Clients are not messaged."}
+            </p>
+          </div>
+
+          <div style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
+            {OVERDUE_BANDS.map((b) => (
+              <button key={b.value} onClick={() => setBand(b.value)} style={subTabButtonStyle(band === b.value)}>
+                {b.label}{typeof bandTotals[b.value] === "number" ? ` (${bandTotals[b.value]})` : ""}
+              </button>
             ))}
           </div>
-          {cases.map((row) => (
-            <div key={row.id} style={rowCardStyle(row)}>
-              <RowFields
-                row={row}
-                stacked={false}
-                onOutcomeChange={handleOutcomeChange}
-                onDateChange={handleDateChange}
-                onStepChange={handleStepChange}
-                onStepOtherChange={handleStepOtherChange}
-                onStepOtherBlur={handleStepOtherBlur}
-                onNameChange={handleNameChange}
-                onPhoneChange={handlePhoneChange}
-              />
-              <StatusBlock row={row} onReopen={handleReopen} onUndo={handleUndo} />
+
+          {overdueLoading && overdueCases.length === 0 ? (
+            <p style={{ color: "#94a3b8" }}>Loading…</p>
+          ) : overdueLoadError ? (
+            <p style={{ color: "#b91c1c" }}>⚠️ {overdueLoadError}</p>
+          ) : overdueCases.length === 0 ? (
+            <p style={{ color: "#94a3b8" }}>No overdue cases in this range.</p>
+          ) : isMobile ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {overdueCases.map((row) => (
+                <div key={row.id} style={rowCardStyle(row)}>
+                  <RowFields
+                    row={row}
+                    stacked
+                    overdueMode
+                    onOutcomeChange={handleOutcomeChange}
+                    onDateChange={handleDateChange}
+                    onStepChange={handleStepChange}
+                    onStepOtherChange={handleStepOtherChange}
+                    onStepOtherBlur={handleStepOtherBlur}
+                    onNameChange={handleNameChange}
+                    onPhoneChange={handlePhoneChange}
+                  />
+                  <StatusBlock row={row} onReopen={handleReopen} onUndo={handleUndo} onSendToClient={handleSendToClient} />
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(8, 1fr)", gap: 10, padding: "0 14px" }}>
+                {["Case Number", "Title", "Today's Hearing", "Outcome", "Next Hearing", "Next Step", "Client Name", "Client Phone"].map((h) => (
+                  <div key={h} style={label}>{h}</div>
+                ))}
+              </div>
+              {overdueCases.map((row) => (
+                <div key={row.id} style={rowCardStyle(row)}>
+                  <RowFields
+                    row={row}
+                    stacked={false}
+                    overdueMode
+                    onOutcomeChange={handleOutcomeChange}
+                    onDateChange={handleDateChange}
+                    onStepChange={handleStepChange}
+                    onStepOtherChange={handleStepOtherChange}
+                    onStepOtherBlur={handleStepOtherBlur}
+                    onNameChange={handleNameChange}
+                    onPhoneChange={handlePhoneChange}
+                  />
+                  <StatusBlock row={row} onReopen={handleReopen} onUndo={handleUndo} onSendToClient={handleSendToClient} />
+                </div>
+              ))}
+            </div>
+          )}
+
+          {!overdueLoadError && overdueCases.length > 0 && overdueHasMore && (
+            <div style={{ textAlign: "center", marginTop: 14 }}>
+              <button
+                onClick={() => loadOverdueCases(band, overdueSkip, true)}
+                disabled={overdueLoading}
+                style={tabButtonStyle(false)}
+              >
+                {overdueLoading ? "Loading…" : "Load more"}
+              </button>
+            </div>
+          )}
+        </>
       )}
     </div>
   );
